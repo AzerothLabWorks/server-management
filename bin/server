@@ -1,0 +1,487 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="0.1.0"
+APP_NAME="server-management"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$APP_NAME"
+CONFIG_FILE="$CONFIG_DIR/config"
+ACTIVE_MARKER="$HOME/.wow-server-active"
+
+AUTH_SERVICE="ac-authserver"
+WORLD_SERVICE="ac-worldserver"
+DATABASE_SERVICE="ac-database"
+
+FORCE=0
+
+usage() {
+    cat <<'USAGE'
+Usage: server [--force] <command>
+
+Manage an AzerothCore Docker server from anywhere inside its server directory.
+
+Commands:
+  start        Start database, authserver, and worldserver
+  stop         Stop the active server stack for this directory
+  restart      Stop, then start the server stack for this directory
+  status       Show active marker, containers, ports, and detected IP
+  logs         Follow authserver and worldserver logs
+  diagnose     Run troubleshooting checks and print suggested fixes
+  diagnostics  Alias for diagnose
+  ip           Print likely server IP addresses for realmlist.wtf
+  config       Show configuration paths and optional allowlist details
+  version      Print version
+  help         Show this help
+
+Options:
+  --force      Allow stop/restart even when the active marker points elsewhere
+
+Environment:
+  SERVER_ALLOWED_DIRS  Colon-separated absolute server directories to allow
+  SERVER_INSTALL_DIR   Installer target directory, default: ~/.local/bin
+
+Optional config file:
+  ~/.config/server-management/config
+
+  allowed_dir=/home/ryan/wow-server-playerbots-hybrid
+  allowed_dir=/home/ryan/wow-server-playerbots-hybrid-dev
+USAGE
+}
+
+info() {
+    printf '%s\n' "$*"
+}
+
+warn() {
+    printf 'WARN: %s\n' "$*" >&2
+}
+
+die() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+have() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+is_abs_path() {
+    case "$1" in
+        /*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+canonical_path() {
+    local path="$1"
+
+    if have realpath; then
+        realpath "$path"
+    else
+        (cd "$path" && pwd -P)
+    fi
+}
+
+find_server_dir() {
+    local dir="$PWD"
+
+    while [[ "$dir" != "/" ]]; do
+        if [[ -f "$dir/docker-compose.yml" && -f "$dir/acore.sh" ]]; then
+            canonical_path "$dir"
+            return 0
+        fi
+
+        dir="$(dirname "$dir")"
+    done
+
+    return 1
+}
+
+configured_allowed_dirs() {
+    local raw entry
+
+    if [[ -n "${SERVER_ALLOWED_DIRS:-}" ]]; then
+        IFS=':' read -r -a entries <<< "$SERVER_ALLOWED_DIRS"
+        for entry in "${entries[@]}"; do
+            [[ -n "$entry" ]] && printf '%s\n' "$entry"
+        done
+    fi
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        while IFS= read -r raw || [[ -n "$raw" ]]; do
+            raw="${raw%%#*}"
+            raw="${raw#"${raw%%[![:space:]]*}"}"
+            raw="${raw%"${raw##*[![:space:]]}"}"
+            case "$raw" in
+                allowed_dir=*)
+                    entry="${raw#allowed_dir=}"
+                    [[ -n "$entry" ]] && printf '%s\n' "$entry"
+                    ;;
+            esac
+        done < "$CONFIG_FILE"
+    fi
+}
+
+has_allowlist() {
+    [[ -n "$(configured_allowed_dirs)" ]]
+}
+
+is_allowed_dir() {
+    local server_dir="$1"
+    local allowed
+
+    if ! has_allowlist; then
+        return 0
+    fi
+
+    while IFS= read -r allowed; do
+        [[ -z "$allowed" ]] && continue
+        [[ "$allowed" == "~/"* ]] && allowed="$HOME/${allowed#~/}"
+        if [[ -d "$allowed" && "$(canonical_path "$allowed")" == "$server_dir" ]]; then
+            return 0
+        fi
+    done < <(configured_allowed_dirs)
+
+    return 1
+}
+
+require_server_dir() {
+    local server_dir
+
+    if ! server_dir="$(find_server_dir)"; then
+        die "Run this from inside an AzerothCore server directory."
+    fi
+
+    if ! is_allowed_dir "$server_dir"; then
+        die "$server_dir is not in the configured allowlist. Add allowed_dir=$server_dir to $CONFIG_FILE."
+    fi
+
+    printf '%s\n' "$server_dir"
+}
+
+compose() {
+    docker compose "$@"
+}
+
+server_label() {
+    local server_dir="$1"
+
+    case "$server_dir" in
+        "$HOME/wow-server-playerbots-hybrid")
+            printf 'production'
+            ;;
+        "$HOME/wow-server-playerbots-hybrid-dev")
+            printf 'development'
+            ;;
+        *)
+            basename "$server_dir"
+            ;;
+    esac
+}
+
+write_active_marker() {
+    local server_dir="$1"
+    local label
+    label="$(server_label "$server_dir")"
+
+    {
+        printf 'label=%s\n' "$label"
+        printf 'dir=%s\n' "$server_dir"
+        printf 'updated=%s\n' "$(date -Is)"
+    } > "$ACTIVE_MARKER"
+}
+
+read_active_dir() {
+    [[ -f "$ACTIVE_MARKER" ]] || return 1
+
+    local dir=""
+    # shellcheck disable=SC1090
+    source "$ACTIVE_MARKER"
+    [[ -n "$dir" ]] || return 1
+    printf '%s\n' "$dir"
+}
+
+show_active_marker() {
+    if [[ ! -f "$ACTIVE_MARKER" ]]; then
+        info "Active marker: unknown (start a server with 'server start' to set this)"
+        return 0
+    fi
+
+    local label="unknown"
+    local dir="unknown"
+    local updated="unknown"
+
+    # shellcheck disable=SC1090
+    source "$ACTIVE_MARKER"
+    info "Active marker: $label"
+    info "Active dir:    $dir"
+    info "Updated:       $updated"
+}
+
+assert_safe_to_stop() {
+    local server_dir="$1"
+    local active_dir
+
+    if [[ "$FORCE" -eq 1 ]]; then
+        return 0
+    fi
+
+    if ! active_dir="$(read_active_dir)"; then
+        die "No active marker found. Re-run with --force if you still want to stop containers for this directory."
+    fi
+
+    active_dir="$(canonical_path "$active_dir")"
+    if [[ "$active_dir" != "$server_dir" ]]; then
+        die "Active server is $active_dir, but current server is $server_dir. cd there or use --force."
+    fi
+}
+
+detect_ips() {
+    local ip
+
+    if have hostname; then
+        hostname -I 2>/dev/null | tr ' ' '\n' | awk 'NF && $1 !~ /^127\./ && $1 !~ /^::1$/ {print $1}'
+    fi
+
+    if have ip; then
+        ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") print $(i+1)}'
+    fi
+}
+
+primary_ip() {
+    detect_ips | awk '!seen[$0]++ {print; exit}'
+}
+
+show_ip() {
+    local printed=0
+
+    info "Likely realmlist IP address(es):"
+    while IFS= read -r ip; do
+        [[ -z "$ip" ]] && continue
+        printf '  %s\n' "$ip"
+        printed=1
+    done < <(detect_ips | awk '!seen[$0]++')
+
+    if [[ "$printed" -eq 0 ]]; then
+        warn "No non-loopback IP address detected."
+        return 1
+    fi
+
+    info
+    info "Client realmlist example:"
+    info "  set realmlist $(primary_ip)"
+}
+
+show_container_table() {
+    docker ps -a --filter "name=^/ac-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+}
+
+show_status() {
+    local server_dir="$1"
+
+    info "Current directory: $(server_label "$server_dir") ($server_dir)"
+    show_active_marker
+    info
+    show_ip || true
+    info
+    show_container_table
+}
+
+stop_current_stack() {
+    local server_dir="$1"
+
+    assert_safe_to_stop "$server_dir"
+    info "Stopping AzerothCore Docker stack in $server_dir"
+    compose down --remove-orphans
+    rm -f "$ACTIVE_MARKER"
+}
+
+show_config() {
+    info "Version:     $VERSION"
+    info "Config file: $CONFIG_FILE"
+    info "Marker file: $ACTIVE_MARKER"
+    info
+
+    if has_allowlist; then
+        info "Allowed directories:"
+        configured_allowed_dirs | sed 's/^/  /'
+    else
+        info "Allowed directories: none configured (any detected AzerothCore directory is allowed)"
+    fi
+}
+
+check_port() {
+    local port="$1"
+    local label="$2"
+
+    if have ss; then
+        if ss -ltn "( sport = :$port )" 2>/dev/null | grep -q ":$port"; then
+            info "OK: $label port $port is listening"
+        else
+            warn "$label port $port does not appear to be listening"
+        fi
+    elif have netstat; then
+        if netstat -ltn 2>/dev/null | grep -q ":$port "; then
+            info "OK: $label port $port is listening"
+        else
+            warn "$label port $port does not appear to be listening"
+        fi
+    else
+        warn "Cannot check $label port $port because neither ss nor netstat is installed"
+    fi
+}
+
+check_docker_service() {
+    if ! have docker; then
+        die "Docker is not installed or not on PATH."
+    fi
+
+    if ! docker info >/dev/null 2>&1; then
+        die "Docker is installed but not responding. Start Docker and try again."
+    fi
+
+    info "OK: Docker is available"
+}
+
+service_status() {
+    local service="$1"
+    docker compose ps "$service" 2>/dev/null || true
+}
+
+diagnose() {
+    local server_dir="$1"
+
+    info "Diagnostics for $(server_label "$server_dir")"
+    info "Server dir: $server_dir"
+    info
+
+    if [[ -f "$server_dir/docker-compose.yml" ]]; then
+        info "OK: docker-compose.yml found"
+    else
+        warn "docker-compose.yml missing"
+    fi
+
+    if [[ -x "$server_dir/acore.sh" ]]; then
+        info "OK: acore.sh found and executable"
+    elif [[ -f "$server_dir/acore.sh" ]]; then
+        warn "acore.sh exists but is not executable; try chmod +x acore.sh"
+    else
+        warn "acore.sh missing"
+    fi
+
+    check_docker_service
+
+    info
+    info "Compose services:"
+    service_status "$DATABASE_SERVICE"
+    service_status "$AUTH_SERVICE"
+    service_status "$WORLD_SERVICE"
+
+    info
+    show_ip || true
+
+    info
+    check_port "${DOCKER_AUTH_EXTERNAL_PORT:-3724}" "authserver"
+    check_port "${DOCKER_WORLD_EXTERNAL_PORT:-8085}" "worldserver"
+    check_port "${DOCKER_SOAP_EXTERNAL_PORT:-7878}" "SOAP"
+
+    info
+    info "Recent authserver logs:"
+    compose logs --tail=40 "$AUTH_SERVICE" 2>/dev/null || warn "Could not read authserver logs"
+
+    info
+    info "Recent worldserver logs:"
+    compose logs --tail=40 "$WORLD_SERVICE" 2>/dev/null || warn "Could not read worldserver logs"
+}
+
+parse_args() {
+    COMMAND=""
+
+    while [[ "$#" -gt 0 ]]; do
+        case "$1" in
+            --force|-f)
+                FORCE=1
+                shift
+                ;;
+            --help|-h)
+                COMMAND="help"
+                shift
+                ;;
+            --version)
+                COMMAND="version"
+                shift
+                ;;
+            *)
+                COMMAND="$1"
+                shift
+                if [[ "$#" -gt 0 ]]; then
+                    die "Unexpected extra argument: $1"
+                fi
+                ;;
+        esac
+    done
+
+    COMMAND="${COMMAND:-help}"
+}
+
+main() {
+    parse_args "$@"
+
+    case "$COMMAND" in
+        help)
+            usage
+            ;;
+        version)
+            info "$VERSION"
+            ;;
+        config)
+            show_config
+            ;;
+        ip)
+            show_ip
+            ;;
+        start|stop|restart|status|logs|diagnose|diagnostics)
+            local server_dir
+            server_dir="$(require_server_dir)"
+            cd "$server_dir"
+
+            case "$COMMAND" in
+                start)
+                    check_docker_service
+                    info "Starting server stack in $server_dir"
+                    compose up -d "$AUTH_SERVICE" "$WORLD_SERVICE"
+                    write_active_marker "$server_dir"
+                    show_status "$server_dir"
+                    ;;
+                stop)
+                    check_docker_service
+                    stop_current_stack "$server_dir"
+                    ;;
+                restart)
+                    check_docker_service
+                    stop_current_stack "$server_dir"
+                    info "Starting server stack in $server_dir"
+                    compose up -d "$AUTH_SERVICE" "$WORLD_SERVICE"
+                    write_active_marker "$server_dir"
+                    show_status "$server_dir"
+                    ;;
+                status)
+                    check_docker_service
+                    show_status "$server_dir"
+                    ;;
+                logs)
+                    check_docker_service
+                    compose logs -f --tail=150 "$WORLD_SERVICE" "$AUTH_SERVICE"
+                    ;;
+                diagnose|diagnostics)
+                    diagnose "$server_dir"
+                    ;;
+            esac
+            ;;
+        *)
+            usage >&2
+            die "Unknown command: $COMMAND"
+            ;;
+    esac
+}
+
+main "$@"

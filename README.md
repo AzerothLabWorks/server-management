@@ -1,0 +1,127 @@
+# server-management
+
+Friendly command-line management for AzerothCore Docker servers.
+
+The `server` command lets users run common server operations without remembering the longer Docker Compose commands:
+
+```bash
+server status
+server logs
+server restart
+server stop
+server start
+server diagnose
+server ip
+```
+
+## Install
+
+Once this repo is published, users can install with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/main/install/install.sh | bash
+```
+
+If `~/.local/bin` is not already on `PATH`, the installer prints the shell profile line to add.
+
+## Usage
+
+Run commands from anywhere inside an AzerothCore server directory. A valid server directory contains both:
+
+- `docker-compose.yml`
+- `acore.sh`
+
+Examples:
+
+```bash
+cd ~/wow-server-playerbots-hybrid
+server start
+server status
+server logs
+```
+
+## Safety
+
+`server-management` avoids blindly stopping every `ac-*` container. When `server start` runs, it writes an active marker to:
+
+```text
+~/.wow-server-active
+```
+
+`server stop` and `server restart` refuse to act if the active marker points at a different server directory. Use `--force` only when you intentionally want to override that protection:
+
+```bash
+server --force stop
+```
+
+For stricter installs, add an allowlist:
+
+```bash
+mkdir -p ~/.config/server-management
+cat > ~/.config/server-management/config <<'EOF'
+allowed_dir=/home/ryan/wow-server-playerbots-hybrid
+allowed_dir=/home/ryan/wow-server-playerbots-hybrid-dev
+EOF
+```
+
+You can also use `SERVER_ALLOWED_DIRS` with colon-separated absolute paths.
+
+## Diagnostics
+
+Use:
+
+```bash
+server diagnose
+```
+
+The diagnostic report checks:
+
+- Whether the current directory looks like an AzerothCore server
+- Whether Docker is installed and responding
+- Compose service status for database, authserver, and worldserver
+- Likely realmlist IP address
+- Common ports: `3724`, `8085`, and `7878`
+- Recent authserver and worldserver logs
+
+Use:
+
+```bash
+server ip
+```
+
+to print likely IP addresses and a realmlist example:
+
+```text
+set realmlist 192.168.1.25
+```
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `server start` | Start `ac-authserver` and `ac-worldserver`, letting Compose bring up dependencies |
+| `server stop` | Stop the current active stack using Docker Compose |
+| `server restart` | Stop, then start the current stack |
+| `server status` | Show active marker, likely IP, and `ac-*` containers |
+| `server logs` | Follow authserver and worldserver logs |
+| `server diagnose` | Run troubleshooting checks |
+| `server diagnostics` | Alias for `diagnose` |
+| `server ip` | Show likely IP addresses for `realmlist.wtf` |
+| `server config` | Show config and marker paths |
+
+## Development
+
+Run basic checks:
+
+```bash
+bash tests/smoke.sh
+```
+
+## Ideas For Future Improvements
+
+- `server doctor --json` for support tickets or Discord troubleshooting
+- `server backup` and `server restore` wrappers for database dumps
+- `server console` to attach to worldserver
+- `server update` to pull images/source and rebuild
+- `server players` if SOAP or database access is configured
+- `server realm set-ip` helper to update the auth database realmlist address
