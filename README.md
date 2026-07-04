@@ -70,17 +70,27 @@ server logs
 
 ## Safety
 
-`server-management` avoids blindly stopping every `ac-*` container. When `server start` runs, it writes an active marker to:
+`server-management` avoids blindly stopping the wrong server. When `server start` runs, it writes an active marker to:
 
 ```text
 ~/.wow-server-active
 ```
 
-`server stop` and `server restart` refuse to act if the active marker points at a different server directory. Use `--force` only when you intentionally want to override that protection:
+Most users should stop the server with:
+
+```bash
+server stop
+```
+
+If `server stop` or `server restart` refuses to run, read the message carefully. It usually means the tool thinks a different server directory is active. Change to the correct server folder and try again.
+
+Advanced recovery option:
 
 ```bash
 server --force stop
 ```
+
+Use `server --force stop` only when you are sure you want to override the safety check. This is mainly useful if the active marker is missing, stale, or points to a server folder that no longer exists.
 
 For stricter installs, add an allowlist:
 
