@@ -16,13 +16,41 @@ server ip
 
 ## Install
 
-Once this repo is published, users can install with:
+Install the latest published version from GitHub:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/main/install/install.sh | bash
 ```
 
-If `~/.local/bin` is not already on `PATH`, the installer prints the shell profile line to add.
+The installer downloads the `server` script from this repository and installs it as:
+
+```text
+~/.local/bin/server
+```
+
+It also makes the command available from future terminal sessions. If `~/.local/bin` is not already on `PATH`, the installer adds this managed line to your shell profile, usually `~/.bashrc`, `~/.zshrc`, or `~/.profile`:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+After installing, open a new terminal or source the profile file printed by the installer, then run:
+
+```bash
+server help
+```
+
+To install somewhere else:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/main/install/install.sh | SERVER_INSTALL_DIR=/usr/local/bin bash
+```
+
+To skip shell profile changes:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/main/install/install.sh | SERVER_UPDATE_PROFILE=0 bash
+```
 
 ## Usage
 

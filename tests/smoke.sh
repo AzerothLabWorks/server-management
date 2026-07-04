@@ -6,6 +6,7 @@ SERVER="$ROOT/bin/server"
 
 bash -n "$SERVER"
 bash -n "$ROOT/install/install.sh"
+bash -n "$ROOT/tests/install-dry-run.sh"
 
 version_output="$("$SERVER" version)"
 help_output="$("$SERVER" help)"
