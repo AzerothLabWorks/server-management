@@ -6,6 +6,7 @@ INSTALL_DIR="${SERVER_INSTALL_DIR:-$HOME/.local/bin}"
 UPDATE_PROFILE="${SERVER_UPDATE_PROFILE:-1}"
 SCRIPT_URL="$REPO_URL/bin/server"
 TARGET="$INSTALL_DIR/server"
+EXISTING_SERVER="$(command -v server 2>/dev/null || true)"
 
 have() {
     command -v "$1" >/dev/null 2>&1
@@ -81,6 +82,12 @@ update_shell_profile() {
 mkdir -p "$INSTALL_DIR"
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
+
+if [[ -n "$EXISTING_SERVER" && "$EXISTING_SERVER" != "$TARGET" ]]; then
+    echo "Existing server command found at $EXISTING_SERVER"
+    echo "This installer will not modify that file."
+    echo "The new version will be installed to $TARGET."
+fi
 
 download "$SCRIPT_URL" "$tmp"
 install -m 0755 "$tmp" "$TARGET"

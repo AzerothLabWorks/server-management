@@ -28,6 +28,8 @@ The installer downloads the `server` script from this repository and installs it
 ~/.local/bin/server
 ```
 
+If you already have a `server` command somewhere else, such as `~/bin/server`, the installer does not overwrite it. It installs the new copy to `~/.local/bin/server` and prints a note showing the existing command it found.
+
 It also makes the command available from future terminal sessions. If `~/.local/bin` is not already on `PATH`, the installer adds this managed line to your shell profile, usually `~/.bashrc`, `~/.zshrc`, or `~/.profile`:
 
 ```bash
