@@ -52,6 +52,24 @@ To skip shell profile changes:
 curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/main/install/install.sh | SERVER_UPDATE_PROFILE=0 bash
 ```
 
+## Supported Environments
+
+`server-management` is intended for machines that run an AzerothCore Docker server.
+
+Supported:
+
+- WSL2 on Windows, when Docker is installed and working
+- Native Linux servers and desktops, such as Ubuntu, Debian, Fedora, Arch Linux, and similar distributions
+- Steam Deck or SteamOS desktop mode, if Docker and Docker Compose are installed and working
+
+Requirements:
+
+- Bash
+- Docker with `docker compose`
+- An AzerothCore server directory containing `docker-compose.yml` and `acore.sh`
+
+This tool manages the server, not the World of Warcraft game client. A Steam or Steam Deck install can still connect as a client, but `server-management` only controls the AzerothCore Docker services.
+
 ## Usage
 
 Run commands from anywhere inside an AzerothCore server directory. A valid server directory contains both:
