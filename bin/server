@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 APP_NAME="server-management"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$APP_NAME"
 CONFIG_FILE="$CONFIG_DIR/config"
@@ -10,19 +10,26 @@ ACTIVE_MARKER="$HOME/.wow-server-active"
 AUTH_SERVICE="ac-authserver"
 WORLD_SERVICE="ac-worldserver"
 DATABASE_SERVICE="ac-database"
+SERVER_TYPE="azerothcore"
+AUTH_PORT="3724"
+WORLD_PORT="8085"
+SOAP_PORT="7878"
+START_SERVICES=("$AUTH_SERVICE" "$WORLD_SERVICE")
 
 FORCE=0
 
 usage() {
     cat <<'USAGE'
-Usage: server [--force] <command>
+Usage: server [--force] <command> [target]
 
-Manage an AzerothCore Docker server from anywhere inside its server directory.
+Manage AzerothCore WoTLK and LegionCore Docker servers.
 
 Commands:
   start        Start database, authserver, and worldserver
   stop         Stop the active server stack for this directory
   restart      Stop, then start the server stack for this directory
+  switch NAME  Stop the active stack and start a configured server
+  list         List configured server names and directories
   status       Show active marker, containers, ports, and detected IP
   logs         Follow authserver and worldserver logs
   diagnose     Run troubleshooting checks and print suggested fixes
@@ -44,6 +51,8 @@ Optional config file:
 
   allowed_dir=/home/ryan/wow-server-playerbots-hybrid
   allowed_dir=/home/ryan/wow-server-playerbots-hybrid-dev
+  server=wotlk|/home/ryan/wow-server-playerbots-hybrid
+  server=legion|/mnt/c/Users/User/OneDrive/Documents/legion-server-lab
 USAGE
 }
 
@@ -85,7 +94,8 @@ find_server_dir() {
     local dir="$PWD"
 
     while [[ "$dir" != "/" ]]; do
-        if [[ -f "$dir/docker-compose.yml" && -f "$dir/acore.sh" ]]; then
+        if [[ -f "$dir/docker-compose.yml" && -f "$dir/acore.sh" ]] || \
+           [[ -f "$dir/compose.yaml" && -f "$dir/scripts/compose.sh" ]]; then
             canonical_path "$dir"
             return 0
         fi
@@ -94,6 +104,44 @@ find_server_dir() {
     done
 
     return 1
+}
+
+detect_server_type() {
+    local server_dir="$1"
+
+    if [[ -f "$server_dir/docker-compose.yml" && -f "$server_dir/acore.sh" ]]; then
+        printf 'azerothcore\n'
+    elif [[ -f "$server_dir/compose.yaml" && -f "$server_dir/scripts/compose.sh" ]]; then
+        printf 'legioncore\n'
+    else
+        return 1
+    fi
+}
+
+configure_server_type() {
+    local server_dir="$1"
+    SERVER_TYPE="$(detect_server_type "$server_dir")" || die "$server_dir is not a supported server directory."
+
+    case "$SERVER_TYPE" in
+        azerothcore)
+            DATABASE_SERVICE="ac-database"
+            AUTH_SERVICE="ac-authserver"
+            WORLD_SERVICE="ac-worldserver"
+            AUTH_PORT="${DOCKER_AUTH_EXTERNAL_PORT:-3724}"
+            WORLD_PORT="${DOCKER_WORLD_EXTERNAL_PORT:-8085}"
+            SOAP_PORT="${DOCKER_SOAP_EXTERNAL_PORT:-7878}"
+            START_SERVICES=("$AUTH_SERVICE" "$WORLD_SERVICE")
+            ;;
+        legioncore)
+            DATABASE_SERVICE="mysql"
+            AUTH_SERVICE="bnetserver"
+            WORLD_SERVICE="worldserver"
+            AUTH_PORT="1119"
+            WORLD_PORT="8085"
+            SOAP_PORT="8081"
+            START_SERVICES=("$DATABASE_SERVICE" "$AUTH_SERVICE" "$WORLD_SERVICE")
+            ;;
+    esac
 }
 
 configured_allowed_dirs() {
@@ -119,6 +167,61 @@ configured_allowed_dirs() {
             esac
         done < "$CONFIG_FILE"
     fi
+}
+
+configured_servers() {
+    local raw entry
+
+    [[ -f "$CONFIG_FILE" ]] || return 0
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        raw="${raw%%#*}"
+        raw="${raw#"${raw%%[![:space:]]*}"}"
+        raw="${raw%"${raw##*[![:space:]]}"}"
+        case "$raw" in
+            server=*)
+                entry="${raw#server=}"
+                [[ "$entry" == *"|"* ]] && printf '%s\n' "$entry"
+                ;;
+        esac
+    done < "$CONFIG_FILE"
+}
+
+resolve_server_target() {
+    local target="$1"
+    local entry name path
+
+    if [[ -d "$target" ]]; then
+        canonical_path "$target"
+        return 0
+    fi
+
+    while IFS= read -r entry; do
+        name="${entry%%|*}"
+        path="${entry#*|}"
+        [[ "$path" == "~/"* ]] && path="$HOME/${path#~/}"
+        if [[ "$name" == "$target" && -d "$path" ]]; then
+            canonical_path "$path"
+            return 0
+        fi
+    done < <(configured_servers)
+
+    return 1
+}
+
+list_servers() {
+    local entry name path type state active_dir=""
+    active_dir="$(read_active_dir 2>/dev/null || true)"
+    printf '%-14s %-12s %-8s %s\n' "NAME" "TYPE" "STATE" "DIRECTORY"
+    while IFS= read -r entry; do
+        name="${entry%%|*}"
+        path="${entry#*|}"
+        [[ "$path" == "~/"* ]] && path="$HOME/${path#~/}"
+        type="invalid"
+        state="stopped"
+        [[ -d "$path" ]] && type="$(detect_server_type "$path" 2>/dev/null || printf 'unknown')"
+        [[ -n "$active_dir" && -d "$path" && "$(canonical_path "$path")" == "$(canonical_path "$active_dir")" ]] && state="active"
+        printf '%-14s %-12s %-8s %s\n' "$name" "$type" "$state" "$path"
+    done < <(configured_servers)
 }
 
 has_allowlist() {
@@ -186,6 +289,7 @@ write_active_marker() {
     {
         printf 'label=%s\n' "$label"
         printf 'dir=%s\n' "$server_dir"
+        printf 'type=%s\n' "$SERVER_TYPE"
         printf 'updated=%s\n' "$(date -Is)"
     } > "$ACTIVE_MARKER"
 }
@@ -208,11 +312,13 @@ show_active_marker() {
 
     local label="unknown"
     local dir="unknown"
+    local type="unknown"
     local updated="unknown"
 
     # shellcheck disable=SC1090
     source "$ACTIVE_MARKER"
     info "Active marker: $label"
+    info "Server type:   $type"
     info "Active dir:    $dir"
     info "Updated:       $updated"
 }
@@ -233,6 +339,17 @@ assert_safe_to_stop() {
     if [[ "$active_dir" != "$server_dir" ]]; then
         die "Active server is $active_dir, but current server is $server_dir. cd there or use --force."
     fi
+}
+
+assert_safe_to_start() {
+    local server_dir="$1"
+    local active_dir
+
+    active_dir="$(read_active_dir 2>/dev/null || true)"
+    [[ -z "$active_dir" ]] && return 0
+    [[ -d "$active_dir" ]] || die "Active server directory no longer exists: $active_dir"
+    active_dir="$(canonical_path "$active_dir")"
+    [[ "$active_dir" == "$server_dir" ]] || die "Active server is $active_dir. Use 'server switch NAME' to change stacks safely."
 }
 
 detect_ips() {
@@ -272,13 +389,14 @@ show_ip() {
 }
 
 show_container_table() {
-    docker ps -a --filter "name=^/ac-" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+    compose ps
 }
 
 show_status() {
     local server_dir="$1"
 
     info "Current directory: $(server_label "$server_dir") ($server_dir)"
+    info "Server type:       $SERVER_TYPE"
     show_active_marker
     info
     show_ip || true
@@ -290,7 +408,7 @@ stop_current_stack() {
     local server_dir="$1"
 
     assert_safe_to_stop "$server_dir"
-    info "Stopping AzerothCore Docker stack in $server_dir"
+    info "Stopping $SERVER_TYPE Docker stack in $server_dir"
     compose down --remove-orphans
     rm -f "$ACTIVE_MARKER"
 }
@@ -305,7 +423,15 @@ show_config() {
         info "Allowed directories:"
         configured_allowed_dirs | sed 's/^/  /'
     else
-        info "Allowed directories: none configured (any detected AzerothCore directory is allowed)"
+        info "Allowed directories: none configured (any detected supported server directory is allowed)"
+    fi
+
+    info
+    info "Configured servers:"
+    if [[ -n "$(configured_servers)" ]]; then
+        configured_servers | sed 's/|/ -> /' | sed 's/^/  /'
+    else
+        info "  none (add server=NAME|ABSOLUTE_PATH entries)"
     fi
 }
 
@@ -354,19 +480,16 @@ diagnose() {
     info "Server dir: $server_dir"
     info
 
-    if [[ -f "$server_dir/docker-compose.yml" ]]; then
-        info "OK: docker-compose.yml found"
-    else
-        warn "docker-compose.yml missing"
-    fi
-
-    if [[ -x "$server_dir/acore.sh" ]]; then
-        info "OK: acore.sh found and executable"
-    elif [[ -f "$server_dir/acore.sh" ]]; then
-        warn "acore.sh exists but is not executable; try chmod +x acore.sh"
-    else
-        warn "acore.sh missing"
-    fi
+    case "$SERVER_TYPE" in
+        azerothcore)
+            [[ -f "$server_dir/docker-compose.yml" ]] && info "OK: docker-compose.yml found" || warn "docker-compose.yml missing"
+            [[ -x "$server_dir/acore.sh" ]] && info "OK: acore.sh found and executable" || warn "acore.sh missing or not executable"
+            ;;
+        legioncore)
+            [[ -f "$server_dir/compose.yaml" ]] && info "OK: compose.yaml found" || warn "compose.yaml missing"
+            [[ -f "$server_dir/.env" ]] && info "OK: Legion .env found" || warn "Legion .env missing"
+            ;;
+    esac
 
     check_docker_service
 
@@ -380,12 +503,12 @@ diagnose() {
     show_ip || true
 
     info
-    check_port "${DOCKER_AUTH_EXTERNAL_PORT:-3724}" "authserver"
-    check_port "${DOCKER_WORLD_EXTERNAL_PORT:-8085}" "worldserver"
-    check_port "${DOCKER_SOAP_EXTERNAL_PORT:-7878}" "SOAP"
+    check_port "$AUTH_PORT" "$AUTH_SERVICE"
+    check_port "$WORLD_PORT" "$WORLD_SERVICE"
+    check_port "$SOAP_PORT" "$([[ "$SERVER_TYPE" == "legioncore" ]] && printf 'REST login' || printf 'SOAP')"
 
     info
-    info "Recent authserver logs:"
+    info "Recent $AUTH_SERVICE logs:"
     compose logs --tail=40 "$AUTH_SERVICE" 2>/dev/null || warn "Could not read authserver logs"
 
     info
@@ -393,8 +516,44 @@ diagnose() {
     compose logs --tail=40 "$WORLD_SERVICE" 2>/dev/null || warn "Could not read worldserver logs"
 }
 
+start_stack() {
+    local server_dir="$1"
+    assert_safe_to_start "$server_dir"
+    check_docker_service
+    info "Starting $SERVER_TYPE server stack in $server_dir"
+    compose up -d "${START_SERVICES[@]}"
+    write_active_marker "$server_dir"
+    show_status "$server_dir"
+}
+
+switch_stack() {
+    local target="$1"
+    local target_dir active_dir=""
+
+    target_dir="$(resolve_server_target "$target")" || die "Unknown server target '$target'. Add server=$target|ABSOLUTE_PATH to $CONFIG_FILE."
+    is_allowed_dir "$target_dir" || die "$target_dir is not in the configured allowlist."
+    check_docker_service
+
+    active_dir="$(read_active_dir 2>/dev/null || true)"
+    if [[ -n "$active_dir" ]]; then
+        active_dir="$(canonical_path "$active_dir")"
+        if [[ "$active_dir" != "$target_dir" ]]; then
+            [[ -d "$active_dir" ]] || die "Active server directory no longer exists: $active_dir"
+            configure_server_type "$active_dir"
+            info "Stopping active $SERVER_TYPE stack in $active_dir"
+            (cd "$active_dir" && compose down --remove-orphans)
+            rm -f "$ACTIVE_MARKER"
+        fi
+    fi
+
+    cd "$target_dir"
+    configure_server_type "$target_dir"
+    start_stack "$target_dir"
+}
+
 parse_args() {
     COMMAND=""
+    TARGET=""
 
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
@@ -413,9 +572,8 @@ parse_args() {
             *)
                 COMMAND="$1"
                 shift
-                if [[ "$#" -gt 0 ]]; then
-                    die "Unexpected extra argument: $1"
-                fi
+                [[ "$#" -gt 0 ]] && TARGET="$1" && shift
+                [[ "$#" -gt 0 ]] && die "Unexpected extra argument: $1"
                 ;;
         esac
     done
@@ -425,6 +583,10 @@ parse_args() {
 
 main() {
     parse_args "$@"
+
+    if [[ -n "$TARGET" && "$COMMAND" != "switch" ]]; then
+        die "Command '$COMMAND' does not accept a target."
+    fi
 
     case "$COMMAND" in
         help)
@@ -436,6 +598,13 @@ main() {
         config)
             show_config
             ;;
+        list)
+            list_servers
+            ;;
+        switch)
+            [[ -n "$TARGET" ]] || die "Usage: server switch NAME_OR_PATH"
+            switch_stack "$TARGET"
+            ;;
         ip)
             show_ip
             ;;
@@ -443,14 +612,11 @@ main() {
             local server_dir
             server_dir="$(require_server_dir)"
             cd "$server_dir"
+            configure_server_type "$server_dir"
 
             case "$COMMAND" in
                 start)
-                    check_docker_service
-                    info "Starting server stack in $server_dir"
-                    compose up -d "$AUTH_SERVICE" "$WORLD_SERVICE"
-                    write_active_marker "$server_dir"
-                    show_status "$server_dir"
+                    start_stack "$server_dir"
                     ;;
                 stop)
                     check_docker_service
@@ -459,10 +625,7 @@ main() {
                 restart)
                     check_docker_service
                     stop_current_stack "$server_dir"
-                    info "Starting server stack in $server_dir"
-                    compose up -d "$AUTH_SERVICE" "$WORLD_SERVICE"
-                    write_active_marker "$server_dir"
-                    show_status "$server_dir"
+                    start_stack "$server_dir"
                     ;;
                 status)
                     check_docker_service

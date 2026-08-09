@@ -1,6 +1,6 @@
 # server-management
 
-Friendly command-line management for AzerothCore Docker servers.
+Friendly command-line management for AzerothCore WoTLK and LegionCore Docker servers.
 
 The `server` command lets users run common server operations without remembering the longer Docker Compose commands:
 
@@ -8,6 +8,8 @@ The `server` command lets users run common server operations without remembering
 server status
 server logs
 server restart
+server list
+server switch legion
 server stop
 server start
 server diagnose
@@ -56,7 +58,8 @@ curl -fsSL https://raw.githubusercontent.com/AzerothLabWorks/server-management/m
 
 ## Supported Environments
 
-`server-management` is intended for machines that run an AzerothCore Docker server.
+`server-management` is intended for machines that run AzerothCore or the
+AzerothLabWorks Legion lab under Docker Compose.
 
 Supported:
 
@@ -68,16 +71,17 @@ Requirements:
 
 - Bash
 - Docker with `docker compose`
-- An AzerothCore server directory containing `docker-compose.yml` and `acore.sh`
+- An AzerothCore directory containing `docker-compose.yml` and `acore.sh`, or
+- A Legion lab directory containing `compose.yaml` and `scripts/compose.sh`
 
 This tool manages the server, not the World of Warcraft game client. A Steam or Steam Deck install can still connect as a client, but `server-management` only controls the AzerothCore Docker services.
 
 ## Usage
 
-Run commands from anywhere inside an AzerothCore server directory. A valid server directory contains both:
-
-- `docker-compose.yml`
-- `acore.sh`
+Run commands from anywhere inside a supported server directory. The tool detects
+the server type and selects the correct Compose services automatically. An
+AzerothCore directory has `docker-compose.yml` plus `acore.sh`; the Legion lab
+has `compose.yaml` plus `scripts/compose.sh`.
 
 Examples:
 
@@ -87,6 +91,29 @@ server start
 server status
 server logs
 ```
+
+## Switching Between WoTLK and Legion
+
+Add named servers to `~/.config/server-management/config` using WSL/Linux paths:
+
+```ini
+allowed_dir=/home/ryan/wow-server-playerbots-hybrid-qa
+allowed_dir=/mnt/c/Users/User/OneDrive/Documents/legion-server-lab
+server=wotlk|/home/ryan/wow-server-playerbots-hybrid-qa
+server=legion|/mnt/c/Users/User/OneDrive/Documents/legion-server-lab
+```
+
+Then switch stacks from any directory:
+
+```bash
+server list
+server switch legion
+server switch wotlk
+```
+
+`switch` reads the active marker, stops that exact Compose project, and only
+then starts the selected stack. This prevents the two world servers from
+competing for port `8085`. A target may also be an absolute directory path.
 
 ## Safety
 
@@ -157,11 +184,13 @@ set realmlist 192.168.1.25
 
 | Command | Description |
 | --- | --- |
-| `server start` | Start `ac-authserver` and `ac-worldserver`, letting Compose bring up dependencies |
+| `server start` | Start the services appropriate to the detected server type |
 | `server stop` | Stop the current active stack using Docker Compose |
 | `server restart` | Stop, then start the current stack |
-| `server status` | Show active marker, likely IP, and `ac-*` containers |
-| `server logs` | Follow authserver and worldserver logs |
+| `server switch NAME` | Safely stop the active stack and start a named server |
+| `server list` | List configured servers, types, and active state |
+| `server status` | Show active marker, detected type, IP, and Compose services |
+| `server logs` | Follow the detected authentication and world services |
 | `server diagnose` | Run troubleshooting checks |
 | `server diagnostics` | Alias for `diagnose` |
 | `server ip` | Show likely IP addresses for `realmlist.wtf` |

@@ -52,3 +52,7 @@ Default AzerothCore ports:
 | `3724` | Auth server |
 | `8085` | World server |
 | `7878` | SOAP |
+
+Legion uses TCP `1119` for Battle.net authentication, `8081` for the local REST
+login endpoint, and `8085`/`8086` for world traffic. Only one WoTLK or Legion
+stack should own `8085` at a time; use `server switch` rather than starting both.
